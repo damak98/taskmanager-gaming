@@ -1,6 +1,7 @@
 package local.taskman;
 
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.app.AlertDialog;
 import android.app.PictureInPictureParams;
 import android.content.BroadcastReceiver;
@@ -14,7 +15,6 @@ import android.content.pm.ResolveInfo;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Insets;
-import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
@@ -30,9 +30,11 @@ import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.widget.BaseAdapter;
 import android.widget.CheckBox;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
+import android.widget.ProgressBar;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.util.ArrayList;
@@ -50,17 +52,6 @@ import java.util.concurrent.Executors;
 import rikka.shizuku.Shizuku;
 
 public class MainActivity extends Activity {
-    static final int BG = 0xFF0A1218;
-    static final int CARD = 0xFF111C25;
-    static final int CARD_SEL = 0xFF173239;
-    static final int CARD_GAMING = 0xFF231D15;
-    static final int ACCENT = 0xFF4FD8C4;
-    static final int TEXT = 0xFFD6E3E8;
-    static final int DIM = 0xFF7A8D96;
-    static final int RED = 0xFFF07178;
-    static final int YELLOW = 0xFFE6C07B;
-    static final int ORANGE = 0xFFFFB86C;
-
     static final Set<String> NEVER = new HashSet<>(Arrays.asList(
         "android",
         "com.android.systemui",
@@ -71,23 +62,34 @@ public class MainActivity extends Activity {
     static final int REQ_SHIZUKU = 7;
 
     Adapter adapter;
-    TextView empty;
     ListView list;
     TextView miniStatus;
     View normalContent;
-    TextView selectBtn;
-    TextView status;
-    TextView stopBtn;
-    TextView toggleBtn;
+    TextView headerSub;
+    TextView bridgeBtn;
+    TextView refreshBtn;
 
-    TextView gamingBadge;
-    LinearLayout gamingCard;
-    TextView gamingToggleBtn;
+    LinearLayout gamingDeck;
+    TextView gamingStatusBadge;
+    TextView gamingSubtitle;
+    UiKit.GamingSwitch gamingSwitch;
+    TextView ramReadout;
+    UiKit.RamMeter ramMeter;
     TextView presetBtn;
-    LinearLayout gamingDetailsRow;
-    TextView gamingSummary;
-    TextView frozenBtn;
     TextView freezePresetBtn;
+    TextView frozenBtn;
+
+    TextView appsTabBtn;
+    TextView allTabBtn;
+    TextView selectBtn;
+
+    LinearLayout loadingView;
+    LinearLayout stateCard;
+    TextView stateTitle;
+    TextView stateDesc;
+    TextView stateActionBtn;
+
+    TextView stopBtn;
 
     final ExecutorService worker = Executors.newSingleThreadExecutor();
     final Handler ui = new Handler(Looper.getMainLooper());
@@ -98,21 +100,21 @@ public class MainActivity extends Activity {
     boolean showEverything = false;
     boolean busy = false;
     boolean gamingReceiverRegistered = false;
+    String lastLoadError = null;
     String note = null;
-    final Typeface mono = Typeface.MONOSPACE;
 
     final Shizuku.OnBinderReceivedListener onBinder = () -> this.ui.post(this::refresh);
     final Shizuku.OnBinderDeadListener onDead = () -> this.ui.post(() -> {
         this.all.clear();
         applyFilter();
-        updateStatus();
+        updateAllUi();
     });
     final Shizuku.OnRequestPermissionResultListener onPermission = (req, res) -> this.ui.post(this::refresh);
     final BroadcastReceiver gamingReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
-            updateGamingUi();
-            updateButtons();
+            updateGamingDeck();
+            updateFilterAndBottom();
             if (MainActivity.this.adapter != null) {
                 MainActivity.this.adapter.notifyDataSetChanged();
             }
@@ -141,11 +143,11 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        getWindow().getDecorView().setBackgroundColor(BG);
+        getWindow().getDecorView().setBackgroundColor(UiKit.BG);
         this.normalContent = buildUi();
-        this.miniStatus = text("Task Manager bridge", 24, ACCENT);
+        this.miniStatus = UiKit.label(this, "Task Manager bridge", 20, UiKit.AMBER, UiKit.SANS_BOLD);
         this.miniStatus.setGravity(Gravity.CENTER);
-        this.miniStatus.setBackgroundColor(BG);
+        this.miniStatus.setBackgroundColor(UiKit.BG);
         setContentView(this.normalContent);
         Shizuku.addBinderReceivedListenerSticky(this.onBinder);
         Shizuku.addBinderDeadListener(this.onDead);
@@ -170,8 +172,7 @@ public class MainActivity extends Activity {
         if (BridgeAccess.enabled(this)) {
             startForegroundService(new Intent(this, BridgeService.class));
         }
-        updateGamingUi();
-        updateButtons();
+        updateAllUi();
         refresh();
     }
 
@@ -209,16 +210,20 @@ public class MainActivity extends Activity {
     }
 
     void refresh() {
+        updateMemoryTelemetry();
         if (this.busy) {
             return;
         }
         if (shizukuState() != 2) {
+            this.lastLoadError = null;
             this.all.clear();
             applyFilter();
-            updateStatus();
+            updateAllUi();
         } else {
             this.busy = true;
-            updateStatus();
+            this.lastLoadError = null;
+            updateContentState();
+            updateHeaderStatus();
             this.worker.execute(() -> {
                 String error = null;
                 List<App> loaded;
@@ -226,12 +231,13 @@ public class MainActivity extends Activity {
                     loaded = loadRunning();
                 } catch (Throwable th) {
                     loaded = new ArrayList<>();
-                    error = th.getClass().getSimpleName() + ": " + th.getMessage();
+                    error = th.getMessage() != null ? th.getMessage() : th.getClass().getSimpleName();
                 }
                 final List<App> finalLoaded = loaded;
                 final String finalError = error;
                 this.ui.post(() -> {
                     this.busy = false;
+                    this.lastLoadError = finalError;
                     this.all.clear();
                     this.all.addAll(finalLoaded);
                     Set<String> present = new HashSet<>();
@@ -239,12 +245,8 @@ public class MainActivity extends Activity {
                         present.add(app.pkg);
                     }
                     this.selected.retainAll(present);
-                    if (finalError != null) {
-                        this.note = "error: " + finalError;
-                    }
                     applyFilter();
-                    updateStatus();
-                    updateGamingUi();
+                    updateAllUi();
                 });
             });
         }
@@ -294,11 +296,11 @@ public class MainActivity extends Activity {
             }
             app.launchable = pm.getLaunchIntentForPackage(app.pkg) != null;
             if (app.pkg.equals(home)) {
-                app.tag = "home screen";
+                app.tag = "Home screen";
             } else if (app.pkg.equals(ime)) {
-                app.tag = "keyboard";
+                app.tag = "Keyboard";
             } else if ("com.personal.adb".equals(app.pkg)) {
-                app.tag = "adb";
+                app.tag = "Local ADB";
             }
             result.add(app);
         }
@@ -371,7 +373,6 @@ public class MainActivity extends Activity {
         if (this.adapter != null) {
             this.adapter.notifyDataSetChanged();
         }
-        updateButtons();
     }
 
     void stopOrFreeze(final List<String> packages) {
@@ -391,7 +392,7 @@ public class MainActivity extends Activity {
         }
         this.busy = true;
         this.note = null;
-        updateStatus();
+        updateHeaderStatus();
         this.worker.execute(() -> {
             int failed = 0;
             for (String pkg : packages) {
@@ -409,7 +410,7 @@ public class MainActivity extends Activity {
                 int stopped = packages.size() - finalFailed;
                 String noun = stopped == 1 ? " app" : " apps";
                 String suffix = finalFailed > 0 ? ", " + finalFailed + " failed" : "";
-                String msg = "stopped " + stopped + noun + suffix;
+                String msg = "Stopped " + stopped + noun + suffix;
                 this.note = msg;
                 Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
                 refresh();
@@ -428,7 +429,7 @@ public class MainActivity extends Activity {
         requestNotificationsIfNeeded();
         this.busy = true;
         this.note = null;
-        updateStatus();
+        updateHeaderStatus();
         this.worker.execute(() -> {
             GamingMode.Report report = GamingMode.freezePackages(this, packages);
             this.ui.post(() -> {
@@ -439,7 +440,7 @@ public class MainActivity extends Activity {
                     msg = report.skipped + " already disabled";
                 } else {
                     String noun = report.succeeded == 1 ? " app" : " apps";
-                    StringBuilder sb = new StringBuilder("froze ").append(report.succeeded).append(noun);
+                    StringBuilder sb = new StringBuilder("Froze ").append(report.succeeded).append(noun);
                     if (report.skipped > 0) {
                         sb.append(", ").append(report.skipped).append(" skipped");
                     }
@@ -450,8 +451,8 @@ public class MainActivity extends Activity {
                 }
                 this.note = msg;
                 Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
-                updateGamingUi();
-                updateButtons();
+                updateGamingDeck();
+                updateFilterAndBottom();
                 refresh();
             });
         });
@@ -467,17 +468,17 @@ public class MainActivity extends Activity {
         }
         this.busy = true;
         this.note = null;
-        updateStatus();
+        updateHeaderStatus();
         this.worker.execute(() -> {
             GamingMode.Report report = GamingMode.unfreezePackages(this, packages);
             this.ui.post(() -> {
                 this.busy = false;
-                String msg = "restored " + report.succeeded + (report.succeeded == 1 ? " app" : " apps")
+                String msg = "Restored " + report.succeeded + (report.succeeded == 1 ? " app" : " apps")
                     + (report.failed > 0 ? ", " + report.failed + " failed" : "");
                 this.note = msg;
                 Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
-                updateGamingUi();
-                updateButtons();
+                updateGamingDeck();
+                updateFilterAndBottom();
                 refresh();
             });
         });
@@ -495,32 +496,27 @@ public class MainActivity extends Activity {
         }
         if (frozen.isEmpty()) {
             GamingMode.setActive(this, false);
-            this.note = "gaming mode OFF";
+            this.note = "Gaming Mode OFF";
             Toast.makeText(this, "Gaming Mode OFF", Toast.LENGTH_SHORT).show();
-            updateGamingUi();
-            updateButtons();
-            if (this.adapter != null) {
-                this.adapter.notifyDataSetChanged();
-            }
+            updateAllUi();
             return;
         }
         this.busy = true;
         this.note = null;
-        updateStatus();
+        updateHeaderStatus();
         this.worker.execute(() -> {
             GamingMode.Report report = GamingMode.turnOffAndRestore(this);
             this.ui.post(() -> {
                 this.busy = false;
                 String msg;
                 if (GamingMode.getFrozen(this).isEmpty() && !GamingMode.isActive(this)) {
-                    msg = "gaming OFF · restored " + report.succeeded + (report.succeeded == 1 ? " app" : " apps");
+                    msg = "Gaming OFF · restored " + report.succeeded + (report.succeeded == 1 ? " app" : " apps");
                 } else {
-                    msg = "restore partial · " + report.succeeded + " ok, " + report.failed + " failed";
+                    msg = "Restore partial · " + report.succeeded + " ok, " + report.failed + " failed";
                 }
                 this.note = msg;
                 Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
-                updateGamingUi();
-                updateButtons();
+                updateAllUi();
                 refresh();
             });
         });
@@ -550,13 +546,9 @@ public class MainActivity extends Activity {
         final List<String> preset = GamingMode.getPresetSorted(this);
         if (preset.isEmpty()) {
             GamingMode.setActive(this, true);
-            this.note = "gaming mode ON";
+            this.note = "Gaming Mode ON";
             Toast.makeText(this, "Gaming Mode ON · stopped apps stay frozen until OFF", Toast.LENGTH_SHORT).show();
-            updateGamingUi();
-            updateButtons();
-            if (this.adapter != null) {
-                this.adapter.notifyDataSetChanged();
-            }
+            updateAllUi();
             return;
         }
         List<String> labels = new ArrayList<>();
@@ -568,22 +560,14 @@ public class MainActivity extends Activity {
             .setMessage("Freeze your " + preset.size() + " preset " + (preset.size() == 1 ? "app" : "apps") + " now?\n\n" + TextUtils.join("\n", labels))
             .setPositiveButton("Freeze preset (" + preset.size() + ")", (d, w) -> {
                 GamingMode.setActive(this, true);
-                updateGamingUi();
-                updateButtons();
-                if (this.adapter != null) {
-                    this.adapter.notifyDataSetChanged();
-                }
+                updateAllUi();
                 freezeApps(preset);
             })
             .setNeutralButton("ON only", (d, w) -> {
                 GamingMode.setActive(this, true);
-                this.note = "gaming mode ON";
+                this.note = "Gaming Mode ON";
                 Toast.makeText(this, "Gaming Mode ON · stopped apps stay frozen until OFF", Toast.LENGTH_SHORT).show();
-                updateGamingUi();
-                updateButtons();
-                if (this.adapter != null) {
-                    this.adapter.notifyDataSetChanged();
-                }
+                updateAllUi();
             })
             .setNegativeButton("Cancel", null)
             .show();
@@ -643,7 +627,7 @@ public class MainActivity extends Activity {
             .setPositiveButton("Save", (dialog, which) -> {
                 Set<String> next = collectChecked(entries, checked);
                 GamingMode.setPreset(this, next);
-                updateGamingUi();
+                updateGamingDeck();
                 Toast.makeText(this, "Saved preset (" + next.size() + ")", Toast.LENGTH_SHORT).show();
             })
             .setNegativeButton("Cancel", null);
@@ -651,7 +635,7 @@ public class MainActivity extends Activity {
             builder.setNeutralButton("Save & freeze", (dialog, which) -> {
                 Set<String> next = collectChecked(entries, checked);
                 GamingMode.setPreset(this, next);
-                updateGamingUi();
+                updateGamingDeck();
                 if (!next.isEmpty()) {
                     freezeApps(new ArrayList<>(next));
                 }
@@ -679,7 +663,7 @@ public class MainActivity extends Activity {
         String[] items = new String[frozen.size()];
         for (int i = 0; i < frozen.size(); i++) {
             String pkg = frozen.get(i);
-            items[i] = labelFor(pkg) + "\n" + pkg + "  [tap to unfreeze]";
+            items[i] = labelFor(pkg) + "\n" + pkg + "  (tap to unfreeze)";
         }
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle("Frozen apps (" + frozen.size() + ")")
@@ -738,9 +722,9 @@ public class MainActivity extends Activity {
         allowShell.setText("Allow Android shell (UID 2000) for this pairing");
         String shellState = BridgeAccess.shellKey(this).isEmpty() ? "off" : "on";
         String err = BridgeService.lastError == null ? "" : "\n" + BridgeService.lastError;
-        new AlertDialog.Builder(this)
+        AlertDialog.Builder builder = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle("Terminal bridge")
-            .setMessage("Bridge: " + state + ".\nPair your Omalauncher terminal to manage apps through Shizuku.\n\nCommands: status, processes, stop, xos-status, xos-protect, gaming.\nShell access: " + shellState + ".\nAfter reboot, start Shizuku and open Task Manager." + err)
+            .setMessage("Bridge: " + state + " (127.0.0.1:38765).\nPair your Omalauncher terminal to manage apps through Shizuku.\n\nCommands: status, processes, stop, xos-status, xos-protect, gaming.\nShell access: " + shellState + ".\nAfter reboot, start Shizuku and open Task Manager." + err)
             .setView(allowShell)
             .setPositiveButton("Pair terminal", (dialog, which) -> {
                 if (shizukuState() != 2) {
@@ -751,21 +735,25 @@ public class MainActivity extends Activity {
                 BridgeAccess.enable(this, true);
                 startForegroundService(new Intent(this, BridgeService.class));
                 String code = BridgeAccess.beginPairing(allowShell.isChecked());
-                new AlertDialog.Builder(this)
+                new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                     .setTitle("Pair terminal")
                     .setMessage("Run: taskman pair\n\nPairing code: " + code + "\n\nValid for 2 minutes and one use. Pairing replaces the previous terminal key.")
                     .setPositiveButton("Done", (d, w) -> BridgeAccess.cancelPairing())
                     .setOnCancelListener(d -> BridgeAccess.cancelPairing())
                     .show();
             })
-            .setNegativeButton("Close", null)
+            .setNegativeButton(BridgeService.running ? "Mini window" : "Close", (dialog, which) -> {
+                if (BridgeService.running) {
+                    showBridgeWindow();
+                }
+            })
             .setNeutralButton("Disable & revoke", (dialog, which) -> {
                 BridgeAccess.enable(this, false);
                 BridgeAccess.revoke(this);
                 stopService(new Intent(this, BridgeService.class));
                 Toast.makeText(this, "Bridge disabled; terminal key revoked", Toast.LENGTH_SHORT).show();
-            })
-            .show();
+            });
+        builder.show();
     }
 
     void onStatusTap() {
@@ -787,8 +775,8 @@ public class MainActivity extends Activity {
     View buildUi() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(BG);
-        final int pad = dp(14);
+        root.setBackgroundColor(UiKit.BG);
+        final int pad = UiKit.dp(this, 14);
         root.setPadding(pad, pad, pad, pad);
         if (Build.VERSION.SDK_INT >= 30) {
             root.setOnApplyWindowInsetsListener((view, insets) -> {
@@ -800,56 +788,109 @@ public class MainActivity extends Activity {
             root.setFitsSystemWindows(true);
         }
 
+        // 1. Header row
         LinearLayout headerRow = new LinearLayout(this);
         headerRow.setOrientation(LinearLayout.HORIZONTAL);
         headerRow.setGravity(Gravity.CENTER_VERTICAL);
-        TextView titleView = text("task manager", 22, ACCENT);
-        headerRow.addView(titleView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f));
-        this.gamingBadge = text("[ GAMING ON ]", 12, ORANGE);
-        this.gamingBadge.setPadding(dp(8), dp(4), dp(8), dp(4));
-        this.gamingBadge.setBackground(rounded(CARD_GAMING, ORANGE));
-        this.gamingBadge.setVisibility(View.GONE);
-        headerRow.addView(this.gamingBadge);
-        root.addView(headerRow);
+        LinearLayout.LayoutParams headerLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        headerLp.bottomMargin = UiKit.dp(this, 12);
 
-        this.status = text("", 13, DIM);
-        this.status.setPadding(0, dp(4), 0, dp(8));
-        this.status.setOnClickListener(v -> onStatusTap());
-        root.addView(this.status);
+        LinearLayout titleCol = new LinearLayout(this);
+        titleCol.setOrientation(LinearLayout.VERTICAL);
+        TextView titleView = UiKit.label(this, "Task Manager", 20, UiKit.TEXT_PRIMARY, UiKit.SANS_BOLD);
+        this.headerSub = UiKit.label(this, "", 12, UiKit.TEXT_SECONDARY, UiKit.SANS);
+        this.headerSub.setSingleLine(true);
+        this.headerSub.setEllipsize(TextUtils.TruncateAt.END);
+        this.headerSub.setPadding(0, UiKit.dp(this, 2), 0, 0);
+        this.headerSub.setOnClickListener(v -> onStatusTap());
+        titleCol.addView(titleView);
+        titleCol.addView(this.headerSub);
+        headerRow.addView(titleCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f));
 
-        this.gamingCard = new LinearLayout(this);
-        this.gamingCard.setOrientation(LinearLayout.VERTICAL);
-        this.gamingCard.setPadding(dp(10), dp(8), dp(10), dp(8));
-        this.gamingCard.setBackground(rounded(CARD, CARD));
-        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        cardLp.bottomMargin = dp(8);
+        this.bridgeBtn = UiKit.keycapButton(this, "Bridge", 13, UiKit.TEXT_PRIMARY, UiKit.SURFACE, UiKit.BORDER_CONTROL, UiKit.SURFACE_PRESSED, 8);
+        this.bridgeBtn.setContentDescription("Open Terminal Bridge settings");
+        this.bridgeBtn.setOnClickListener(v -> showBridge());
+        LinearLayout.LayoutParams bridgeLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bridgeLp.rightMargin = UiKit.dp(this, 8);
+        headerRow.addView(this.bridgeBtn, bridgeLp);
 
-        LinearLayout gamingTop = new LinearLayout(this);
-        gamingTop.setOrientation(LinearLayout.HORIZONTAL);
-        gamingTop.setGravity(Gravity.CENTER_VERTICAL);
-        this.gamingToggleBtn = text("[ gaming: OFF ]", 13, ACCENT);
-        this.gamingToggleBtn.setPadding(0, dp(4), dp(10), dp(4));
-        this.gamingToggleBtn.setOnClickListener(v -> onGamingToggleTap());
-        gamingTop.addView(this.gamingToggleBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f));
+        this.refreshBtn = UiKit.keycapButton(this, "Refresh", 13, UiKit.TEXT_PRIMARY, UiKit.SURFACE, UiKit.BORDER_CONTROL, UiKit.SURFACE_PRESSED, 8);
+        this.refreshBtn.setContentDescription("Refresh running processes");
+        this.refreshBtn.setOnClickListener(v -> {
+            this.note = null;
+            refresh();
+        });
+        headerRow.addView(this.refreshBtn);
+        root.addView(headerRow, headerLp);
 
-        this.presetBtn = text("[ preset (0) ]", 13, ACCENT);
-        this.presetBtn.setPadding(dp(8), dp(4), 0, dp(4));
+        // 2. Gaming Mode Instrument Deck (focal point)
+        this.gamingDeck = new LinearLayout(this);
+        this.gamingDeck.setOrientation(LinearLayout.VERTICAL);
+        this.gamingDeck.setPadding(UiKit.dp(this, 14), UiKit.dp(this, 12), UiKit.dp(this, 14), UiKit.dp(this, 12));
+        this.gamingDeck.setBackground(UiKit.roundRect(this, UiKit.SURFACE, UiKit.BORDER_SUBTLE, 1, 14));
+        LinearLayout.LayoutParams deckLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        deckLp.bottomMargin = UiKit.dp(this, 12);
+
+        LinearLayout switchRow = new LinearLayout(this);
+        switchRow.setOrientation(LinearLayout.HORIZONTAL);
+        switchRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        LinearLayout gamingTextCol = new LinearLayout(this);
+        gamingTextCol.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout gamingTitleRow = new LinearLayout(this);
+        gamingTitleRow.setOrientation(LinearLayout.HORIZONTAL);
+        gamingTitleRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView gamingTitle = UiKit.label(this, "Gaming Mode", 15, UiKit.TEXT_PRIMARY, UiKit.SANS_BOLD);
+        LinearLayout.LayoutParams gtLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        gtLp.rightMargin = UiKit.dp(this, 8);
+        gamingTitleRow.addView(gamingTitle, gtLp);
+
+        this.gamingStatusBadge = UiKit.label(this, "OFF", 11, UiKit.TEXT_SECONDARY, UiKit.MONO_BOLD);
+        this.gamingStatusBadge.setPadding(UiKit.dp(this, 7), UiKit.dp(this, 2), UiKit.dp(this, 7), UiKit.dp(this, 2));
+        this.gamingStatusBadge.setBackground(UiKit.roundRect(this, UiKit.SURFACE_RAISED, UiKit.BORDER_SUBTLE, 1, 6));
+        gamingTitleRow.addView(this.gamingStatusBadge);
+        gamingTextCol.addView(gamingTitleRow);
+
+        this.gamingSubtitle = UiKit.label(this, "Stopped apps stay frozen until OFF", 12, UiKit.TEXT_SECONDARY, UiKit.SANS);
+        this.gamingSubtitle.setPadding(0, UiKit.dp(this, 3), UiKit.dp(this, 8), 0);
+        gamingTextCol.addView(this.gamingSubtitle);
+        switchRow.addView(gamingTextCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f));
+
+        this.gamingSwitch = new UiKit.GamingSwitch(this);
+        this.gamingSwitch.setOnClickListener(v -> onGamingToggleTap());
+        switchRow.addView(this.gamingSwitch);
+        this.gamingDeck.addView(switchRow);
+
+        // Real Hardware RAM Telemetry
+        LinearLayout ramLabelRow = new LinearLayout(this);
+        ramLabelRow.setOrientation(LinearLayout.HORIZONTAL);
+        ramLabelRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams ramLabelLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ramLabelLp.topMargin = UiKit.dp(this, 10);
+        ramLabelLp.bottomMargin = UiKit.dp(this, 5);
+        TextView ramTitle = UiKit.label(this, "DEVICE MEMORY", 11, UiKit.TEXT_SECONDARY, UiKit.SANS_BOLD);
+        ramLabelRow.addView(ramTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f));
+        this.ramReadout = UiKit.label(this, "...", 12, UiKit.TEXT_PRIMARY, UiKit.MONO_BOLD);
+        ramLabelRow.addView(this.ramReadout);
+        this.gamingDeck.addView(ramLabelRow, ramLabelLp);
+
+        this.ramMeter = new UiKit.RamMeter(this);
+        LinearLayout.LayoutParams meterLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, UiKit.dp(this, 6));
+        meterLp.bottomMargin = UiKit.dp(this, 10);
+        this.gamingDeck.addView(this.ramMeter, meterLp);
+
+        // Deck action buttons
+        LinearLayout deckActions = new LinearLayout(this);
+        deckActions.setOrientation(LinearLayout.HORIZONTAL);
+        this.presetBtn = UiKit.keycapButton(this, "Preset (0)", 13, UiKit.TEXT_PRIMARY, UiKit.SURFACE_RAISED, UiKit.BORDER_CONTROL, UiKit.SURFACE_PRESSED, 8);
+        this.presetBtn.setContentDescription("Configure Gaming Preset apps");
         this.presetBtn.setOnClickListener(v -> showPresetPicker());
-        gamingTop.addView(this.presetBtn);
-        this.gamingCard.addView(gamingTop);
+        LinearLayout.LayoutParams presetLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        presetLp.rightMargin = UiKit.dp(this, 8);
+        deckActions.addView(this.presetBtn, presetLp);
 
-        this.gamingDetailsRow = new LinearLayout(this);
-        this.gamingDetailsRow.setOrientation(LinearLayout.HORIZONTAL);
-        this.gamingDetailsRow.setGravity(Gravity.CENTER_VERTICAL);
-        this.gamingDetailsRow.setPadding(0, dp(4), 0, 0);
-
-        this.gamingSummary = text("", 11, DIM);
-        this.gamingSummary.setSingleLine(true);
-        this.gamingSummary.setEllipsize(TextUtils.TruncateAt.END);
-        this.gamingDetailsRow.addView(this.gamingSummary, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f));
-
-        this.freezePresetBtn = text("[ freeze preset ]", 12, ORANGE);
-        this.freezePresetBtn.setPadding(dp(8), dp(4), 0, dp(4));
+        this.freezePresetBtn = UiKit.keycapButton(this, "Freeze preset", 13, UiKit.AMBER, UiKit.SURFACE_GAMING, UiKit.AMBER, UiKit.SURFACE_GAMING_PRESSED, 8);
+        this.freezePresetBtn.setContentDescription("Freeze saved preset apps now");
         this.freezePresetBtn.setOnClickListener(v -> {
             List<String> preset = GamingMode.getPresetSorted(this);
             List<String> toFreeze = new ArrayList<>();
@@ -865,51 +906,75 @@ public class MainActivity extends Activity {
                 freezeApps(toFreeze);
             }
         });
-        this.gamingDetailsRow.addView(this.freezePresetBtn);
+        LinearLayout.LayoutParams fpLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        fpLp.rightMargin = UiKit.dp(this, 8);
+        deckActions.addView(this.freezePresetBtn, fpLp);
 
-        this.frozenBtn = text("[ frozen (0) ]", 12, ORANGE);
-        this.frozenBtn.setPadding(dp(8), dp(4), 0, dp(4));
+        this.frozenBtn = UiKit.keycapButton(this, "Frozen (0)", 13, UiKit.AMBER, UiKit.SURFACE_GAMING, UiKit.AMBER, UiKit.SURFACE_GAMING_PRESSED, 8);
+        this.frozenBtn.setContentDescription("Inspect or unfreeze frozen apps");
         this.frozenBtn.setOnClickListener(v -> showFrozenDialog());
-        this.gamingDetailsRow.addView(this.frozenBtn);
+        deckActions.addView(this.frozenBtn);
 
-        this.gamingCard.addView(this.gamingDetailsRow);
-        root.addView(this.gamingCard, cardLp);
+        this.gamingDeck.addView(deckActions);
+        root.addView(this.gamingDeck, deckLp);
 
-        LinearLayout bridgeRow = new LinearLayout(this);
-        TextView bridgeBtn = button("[ terminal bridge ]", ACCENT);
-        bridgeBtn.setOnClickListener(v -> showBridge());
-        bridgeRow.addView(bridgeBtn);
-        TextView miniBtn = button("[ mini window ]", ACCENT);
-        miniBtn.setOnClickListener(v -> showBridgeWindow());
-        bridgeRow.addView(miniBtn);
-        root.addView(bridgeRow);
+        // 3. Process Filter & Select Row
+        LinearLayout filterRow = new LinearLayout(this);
+        filterRow.setOrientation(LinearLayout.HORIZONTAL);
+        filterRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams filterLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        filterLp.bottomMargin = UiKit.dp(this, 10);
 
-        LinearLayout actionRow = new LinearLayout(this);
-        actionRow.setOrientation(LinearLayout.HORIZONTAL);
-        TextView refreshBtn = button("[ refresh ]", ACCENT);
-        refreshBtn.setOnClickListener(v -> {
-            this.note = null;
-            refresh();
+        LinearLayout segGroup = new LinearLayout(this);
+        segGroup.setOrientation(LinearLayout.HORIZONTAL);
+        segGroup.setPadding(UiKit.dp(this, 3), UiKit.dp(this, 3), UiKit.dp(this, 3), UiKit.dp(this, 3));
+        segGroup.setBackground(UiKit.roundRect(this, UiKit.SURFACE, UiKit.BORDER_SUBTLE, 1, 10));
+
+        this.appsTabBtn = UiKit.keycapButton(this, "Apps (0)", 13, UiKit.TEXT_PRIMARY, UiKit.SURFACE_RAISED, UiKit.BORDER_CONTROL, UiKit.SURFACE_PRESSED, 8);
+        this.appsTabBtn.setContentDescription("Show launchable apps only");
+        this.appsTabBtn.setOnClickListener(v -> {
+            if (this.showEverything) {
+                this.showEverything = false;
+                applyFilter();
+                updateFilterAndBottom();
+                updateContentState();
+            }
         });
-        this.selectBtn = button("[ select all ]", ACCENT);
+        LinearLayout.LayoutParams tabLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tabLp.rightMargin = UiKit.dp(this, 4);
+        segGroup.addView(this.appsTabBtn, tabLp);
+
+        this.allTabBtn = UiKit.keycapButton(this, "All (0)", 13, UiKit.TEXT_SECONDARY, UiKit.SURFACE, UiKit.SURFACE, UiKit.SURFACE_PRESSED, 8);
+        this.allTabBtn.setContentDescription("Show all user and background processes");
+        this.allTabBtn.setOnClickListener(v -> {
+            if (!this.showEverything) {
+                this.showEverything = true;
+                applyFilter();
+                updateFilterAndBottom();
+                updateContentState();
+            }
+        });
+        segGroup.addView(this.allTabBtn);
+
+        LinearLayout.LayoutParams segLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f);
+        segLp.rightMargin = UiKit.dp(this, 8);
+        filterRow.addView(segGroup, segLp);
+
+        this.selectBtn = UiKit.keycapButton(this, "Select all", 13, UiKit.TEXT_PRIMARY, UiKit.SURFACE, UiKit.BORDER_CONTROL, UiKit.SURFACE_PRESSED, 8);
+        this.selectBtn.setContentDescription("Select or clear all visible apps");
         this.selectBtn.setOnClickListener(v -> toggleSelectAll());
-        this.toggleBtn = button("", ACCENT);
-        this.toggleBtn.setOnClickListener(v -> {
-            this.showEverything = !this.showEverything;
-            applyFilter();
-            updateStatus();
-        });
-        actionRow.addView(refreshBtn);
-        actionRow.addView(this.selectBtn);
-        actionRow.addView(this.toggleBtn);
-        root.addView(actionRow);
+        filterRow.addView(this.selectBtn);
+        root.addView(filterRow, filterLp);
+
+        // 4. Main Content Area (List + explicit Loading / Empty / Error states)
+        FrameLayout contentHost = new FrameLayout(this);
 
         this.list = new ListView(this);
         this.list.setDivider(null);
-        this.list.setDividerHeight(dp(6));
+        this.list.setDividerHeight(UiKit.dp(this, 8));
         this.list.setSelector(new GradientDrawable());
         this.list.setCacheColorHint(0);
-        this.list.setPadding(0, dp(8), 0, dp(8));
+        this.list.setPadding(0, 0, 0, UiKit.dp(this, 4));
         this.list.setClipToPadding(false);
         this.adapter = new Adapter();
         this.list.setAdapter(this.adapter);
@@ -922,88 +987,286 @@ public class MainActivity extends Activity {
                 this.selected.add(app.pkg);
             }
             this.adapter.notifyDataSetChanged();
-            updateButtons();
+            updateFilterAndBottom();
         });
+        contentHost.addView(this.list, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        this.empty = text("", 14, DIM);
-        this.empty.setGravity(Gravity.CENTER);
-        this.empty.setPadding(dp(16), dp(40), dp(16), dp(40));
-        root.addView(this.empty, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1.0f));
-        this.list.setEmptyView(this.empty);
-        root.addView(this.list, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1.0f));
+        this.loadingView = new LinearLayout(this);
+        this.loadingView.setOrientation(LinearLayout.VERTICAL);
+        this.loadingView.setGravity(Gravity.CENTER);
+        this.loadingView.setPadding(UiKit.dp(this, 24), UiKit.dp(this, 24), UiKit.dp(this, 24), UiKit.dp(this, 24));
+        ProgressBar spinner = new ProgressBar(this);
+        spinner.setIndeterminateTintList(ColorStateList.valueOf(UiKit.AMBER));
+        LinearLayout.LayoutParams spinLp = new LinearLayout.LayoutParams(UiKit.dp(this, 32), UiKit.dp(this, 32));
+        spinLp.bottomMargin = UiKit.dp(this, 12);
+        this.loadingView.addView(spinner, spinLp);
+        this.loadingView.addView(UiKit.label(this, "Scanning running processes...", 14, UiKit.TEXT_PRIMARY, UiKit.SANS_BOLD));
+        TextView loadingSub = UiKit.label(this, "Reading memory usage via Shizuku", 12, UiKit.TEXT_SECONDARY, UiKit.SANS);
+        loadingSub.setPadding(0, UiKit.dp(this, 4), 0, 0);
+        this.loadingView.addView(loadingSub);
+        contentHost.addView(this.loadingView, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        this.stopBtn = text("", 16, RED);
-        this.stopBtn.setGravity(Gravity.CENTER);
-        this.stopBtn.setPadding(dp(12), dp(14), dp(12), dp(14));
+        this.stateCard = new LinearLayout(this);
+        this.stateCard.setOrientation(LinearLayout.VERTICAL);
+        this.stateCard.setGravity(Gravity.CENTER_HORIZONTAL);
+        this.stateCard.setPadding(UiKit.dp(this, 20), UiKit.dp(this, 20), UiKit.dp(this, 20), UiKit.dp(this, 20));
+        this.stateCard.setBackground(UiKit.roundRect(this, UiKit.SURFACE, UiKit.BORDER_SUBTLE, 1, 12));
+        this.stateTitle = UiKit.label(this, "", 16, UiKit.TEXT_PRIMARY, UiKit.SANS_BOLD);
+        this.stateTitle.setGravity(Gravity.CENTER);
+        this.stateCard.addView(this.stateTitle);
+
+        this.stateDesc = UiKit.label(this, "", 13, UiKit.TEXT_SECONDARY, UiKit.SANS);
+        this.stateDesc.setGravity(Gravity.CENTER);
+        this.stateDesc.setPadding(0, UiKit.dp(this, 6), 0, UiKit.dp(this, 14));
+        this.stateCard.addView(this.stateDesc);
+
+        this.stateActionBtn = UiKit.keycapButton(this, "", 14, UiKit.BG, UiKit.AMBER, UiKit.AMBER, UiKit.AMBER, 8);
+        this.stateCard.addView(this.stateActionBtn);
+
+        FrameLayout.LayoutParams stateWrapLp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        stateWrapLp.gravity = Gravity.CENTER;
+        contentHost.addView(this.stateCard, stateWrapLp);
+
+        root.addView(contentHost, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1.0f));
+
+        // 5. Bottom Action Bar
+        this.stopBtn = UiKit.keycapButton(this, "Select apps to force stop", 15, UiKit.TEXT_SECONDARY, UiKit.SURFACE, UiKit.BORDER_SUBTLE, UiKit.SURFACE_PRESSED, 10);
+        this.stopBtn.setMinHeight(UiKit.dp(this, 48));
         this.stopBtn.setOnClickListener(v -> confirmStopSelected());
         LinearLayout.LayoutParams stopLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        stopLp.topMargin = dp(8);
+        stopLp.topMargin = UiKit.dp(this, 10);
         root.addView(this.stopBtn, stopLp);
 
-        updateGamingUi();
-        updateButtons();
-        updateStatus();
+        updateAllUi();
         return root;
     }
 
-    void updateGamingUi() {
-        if (this.gamingCard == null) {
+    void updateAllUi() {
+        updateHeaderStatus();
+        updateMemoryTelemetry();
+        updateGamingDeck();
+        updateFilterAndBottom();
+        updateContentState();
+    }
+
+    void updateHeaderStatus() {
+        if (this.headerSub == null) {
+            return;
+        }
+        int s = shizukuState();
+        if (s == 0) {
+            this.headerSub.setText("Shizuku offline · tap to open");
+            this.headerSub.setTextColor(UiKit.AMBER);
+        } else if (s == 1) {
+            this.headerSub.setText("Permission needed · tap to allow Shizuku");
+            this.headerSub.setTextColor(UiKit.AMBER);
+        } else if (this.busy) {
+            this.headerSub.setText("Working...");
+            this.headerSub.setTextColor(UiKit.TEXT_SECONDARY);
+        } else {
+            int count = this.shown.size();
+            String noun = count == 1 ? " process" : " processes";
+            String base = "Shizuku ready · " + count + noun;
+            this.headerSub.setText(this.note != null ? base + " · " + this.note : base);
+            this.headerSub.setTextColor(UiKit.TEXT_SECONDARY);
+        }
+    }
+
+    void updateMemoryTelemetry() {
+        if (this.ramReadout == null || this.ramMeter == null) {
+            return;
+        }
+        ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+        if (am == null) {
+            return;
+        }
+        ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+        am.getMemoryInfo(mi);
+        long total = mi.totalMem;
+        long used = Math.max(0L, total - mi.availMem);
+        int pct = total > 0 ? (int) Math.round((used * 100.0d) / total) : 0;
+        this.ramReadout.setText(String.format(Locale.US, "%.1f / %.1f GB (%d%%)",
+            used / 1073741824.0d, total / 1073741824.0d, pct));
+        boolean highlight = GamingMode.isActive(this) || pct >= 80;
+        this.ramMeter.setUsage(pct, highlight);
+    }
+
+    void updateGamingDeck() {
+        if (this.gamingDeck == null) {
             return;
         }
         boolean active = GamingMode.isActive(this);
         List<String> frozen = GamingMode.getFrozen(this);
         Set<String> preset = GamingMode.getPreset(this);
 
-        this.presetBtn.setText("[ preset (" + preset.size() + ") ]");
+        this.gamingSwitch.setState(active, !active && !frozen.isEmpty());
+        this.presetBtn.setText("Preset (" + preset.size() + ")");
+
         if (active) {
-            this.gamingBadge.setText("[ GAMING ON ]");
-            this.gamingBadge.setVisibility(View.VISIBLE);
-            this.gamingCard.setBackground(rounded(CARD_GAMING, ORANGE));
-            this.gamingToggleBtn.setText("[ gaming: ON · tap to restore ]");
-            this.gamingToggleBtn.setTextColor(ORANGE);
+            this.gamingDeck.setBackground(UiKit.roundRect(this, UiKit.SURFACE_GAMING, UiKit.AMBER, 1, 14));
+            this.gamingStatusBadge.setText("ON");
+            this.gamingStatusBadge.setTextColor(UiKit.BG);
+            this.gamingStatusBadge.setBackground(UiKit.roundRect(this, UiKit.AMBER, UiKit.AMBER, 0, 6));
+            this.gamingSubtitle.setText(frozen.isEmpty()
+                ? "Active · stopped apps stay frozen until OFF"
+                : frozen.size() + (frozen.size() == 1 ? " app frozen" : " apps frozen") + " · tap switch to restore");
         } else if (!frozen.isEmpty()) {
-            this.gamingBadge.setText("[ RESTORE PENDING ]");
-            this.gamingBadge.setVisibility(View.VISIBLE);
-            this.gamingCard.setBackground(rounded(CARD_GAMING, YELLOW));
-            this.gamingToggleBtn.setText("[ restore (" + frozen.size() + ") & OFF ]");
-            this.gamingToggleBtn.setTextColor(YELLOW);
+            this.gamingDeck.setBackground(UiKit.roundRect(this, UiKit.SURFACE_GAMING, UiKit.AMBER, 1, 14));
+            this.gamingStatusBadge.setText("PENDING");
+            this.gamingStatusBadge.setTextColor(UiKit.AMBER);
+            this.gamingStatusBadge.setBackground(UiKit.roundRect(this, UiKit.SURFACE_RAISED, UiKit.AMBER, 1, 6));
+            this.gamingSubtitle.setText(frozen.size() + " frozen apps waiting · tap switch to restore");
         } else {
-            this.gamingBadge.setVisibility(View.GONE);
-            this.gamingCard.setBackground(rounded(CARD, CARD));
-            this.gamingToggleBtn.setText("[ gaming: OFF ]");
-            this.gamingToggleBtn.setTextColor(ACCENT);
+            this.gamingDeck.setBackground(UiKit.roundRect(this, UiKit.SURFACE, UiKit.BORDER_SUBTLE, 1, 14));
+            this.gamingStatusBadge.setText("OFF");
+            this.gamingStatusBadge.setTextColor(UiKit.TEXT_SECONDARY);
+            this.gamingStatusBadge.setBackground(UiKit.roundRect(this, UiKit.SURFACE_RAISED, UiKit.BORDER_SUBTLE, 1, 6));
+            this.gamingSubtitle.setText("Stopped apps stay frozen until OFF");
         }
 
-        if (active || !frozen.isEmpty()) {
-            this.gamingDetailsRow.setVisibility(View.VISIBLE);
-            if (frozen.isEmpty()) {
-                this.gamingSummary.setText("stopped apps stay frozen until OFF");
-                this.frozenBtn.setVisibility(View.GONE);
-            } else {
-                List<String> names = new ArrayList<>();
-                int maxNames = Math.min(3, frozen.size());
-                for (int i = 0; i < maxNames; i++) {
-                    names.add(labelFor(frozen.get(i)));
-                }
-                String extra = frozen.size() > 3 ? " +" + (frozen.size() - 3) : "";
-                this.gamingSummary.setText("frozen: " + TextUtils.join(", ", names) + extra);
-                this.frozenBtn.setText("[ frozen (" + frozen.size() + ") ]");
-                this.frozenBtn.setVisibility(View.VISIBLE);
-            }
-            boolean hasUnfrozenPreset = false;
-            if (active && !preset.isEmpty()) {
-                Set<String> frozenSet = new HashSet<>(frozen);
-                for (String p : preset) {
-                    if (!frozenSet.contains(p)) {
-                        hasUnfrozenPreset = true;
-                        break;
-                    }
-                }
-            }
-            this.freezePresetBtn.setVisibility(hasUnfrozenPreset ? View.VISIBLE : View.GONE);
+        if (!frozen.isEmpty()) {
+            this.frozenBtn.setText("Frozen (" + frozen.size() + ")");
+            this.frozenBtn.setVisibility(View.VISIBLE);
         } else {
-            this.gamingDetailsRow.setVisibility(View.GONE);
+            this.frozenBtn.setVisibility(View.GONE);
         }
+
+        boolean hasUnfrozenPreset = false;
+        if (active && !preset.isEmpty()) {
+            Set<String> frozenSet = new HashSet<>(frozen);
+            for (String p : preset) {
+                if (!frozenSet.contains(p)) {
+                    hasUnfrozenPreset = true;
+                    break;
+                }
+            }
+        }
+        this.freezePresetBtn.setVisibility(hasUnfrozenPreset ? View.VISIBLE : View.GONE);
+    }
+
+    void updateFilterAndBottom() {
+        if (this.stopBtn == null) {
+            return;
+        }
+        int appCount = 0;
+        for (App a : this.all) {
+            if (a.launchable) {
+                appCount++;
+            }
+        }
+        int allCount = this.all.size();
+        this.appsTabBtn.setText("Apps (" + appCount + ")");
+        this.allTabBtn.setText("All (" + allCount + ")");
+
+        if (!this.showEverything) {
+            this.appsTabBtn.setTextColor(UiKit.TEXT_PRIMARY);
+            this.appsTabBtn.setBackground(UiKit.keycapBg(this, UiKit.SURFACE_RAISED, UiKit.BORDER_CONTROL, UiKit.SURFACE_PRESSED, 8));
+            this.allTabBtn.setTextColor(UiKit.TEXT_SECONDARY);
+            this.allTabBtn.setBackground(UiKit.keycapBg(this, UiKit.SURFACE, UiKit.SURFACE, UiKit.SURFACE_PRESSED, 8));
+        } else {
+            this.allTabBtn.setTextColor(UiKit.TEXT_PRIMARY);
+            this.allTabBtn.setBackground(UiKit.keycapBg(this, UiKit.SURFACE_RAISED, UiKit.BORDER_CONTROL, UiKit.SURFACE_PRESSED, 8));
+            this.appsTabBtn.setTextColor(UiKit.TEXT_SECONDARY);
+            this.appsTabBtn.setBackground(UiKit.keycapBg(this, UiKit.SURFACE, UiKit.SURFACE, UiKit.SURFACE_PRESSED, 8));
+        }
+
+        int totalSelectable = 0;
+        for (App app : this.shown) {
+            if (app.tag == null) {
+                totalSelectable++;
+            }
+        }
+        int count = this.selected.size();
+        this.selectBtn.setText((totalSelectable > 0 && count == totalSelectable) ? "Clear" : "Select all");
+        this.selectBtn.setEnabled(totalSelectable > 0);
+        this.selectBtn.setTextColor(totalSelectable > 0 ? UiKit.TEXT_PRIMARY : UiKit.TEXT_SECONDARY);
+
+        boolean gaming = GamingMode.isActive(this);
+        if (count == 0) {
+            this.stopBtn.setText(gaming ? "Select apps to freeze" : "Select apps to force stop");
+            this.stopBtn.setTextColor(UiKit.TEXT_SECONDARY);
+            this.stopBtn.setBackground(UiKit.keycapBg(this, UiKit.SURFACE, UiKit.BORDER_SUBTLE, UiKit.SURFACE_PRESSED, 10));
+            this.stopBtn.setEnabled(false);
+        } else {
+            String noun = count == 1 ? " app" : " apps";
+            if (gaming) {
+                this.stopBtn.setText("Freeze " + count + noun);
+                this.stopBtn.setBackground(UiKit.keycapBg(this, UiKit.AMBER, UiKit.AMBER, UiKit.AMBER, 10));
+            } else {
+                this.stopBtn.setText("Force stop " + count + noun);
+                this.stopBtn.setBackground(UiKit.keycapBg(this, UiKit.RED, UiKit.RED, UiKit.RED, 10));
+            }
+            this.stopBtn.setTextColor(UiKit.BG);
+            this.stopBtn.setEnabled(true);
+        }
+    }
+
+    void updateContentState() {
+        if (this.list == null || this.loadingView == null || this.stateCard == null) {
+            return;
+        }
+        int s = shizukuState();
+        if (s == 0) {
+            this.list.setVisibility(View.GONE);
+            this.loadingView.setVisibility(View.GONE);
+            this.stateCard.setVisibility(View.VISIBLE);
+            this.stateTitle.setText("Shizuku is not running");
+            this.stateDesc.setText("Start Shizuku via Wireless Debugging or ADB to read running memory and freeze apps.");
+            this.stateActionBtn.setText("Open Shizuku");
+            this.stateActionBtn.setOnClickListener(v -> onStatusTap());
+            return;
+        }
+        if (s == 1) {
+            this.list.setVisibility(View.GONE);
+            this.loadingView.setVisibility(View.GONE);
+            this.stateCard.setVisibility(View.VISIBLE);
+            this.stateTitle.setText("Permission required");
+            this.stateDesc.setText("Allow Task Manager in Shizuku so it can read process memory and stop or freeze apps.");
+            this.stateActionBtn.setText("Allow Shizuku");
+            this.stateActionBtn.setOnClickListener(v -> onStatusTap());
+            return;
+        }
+        if (this.busy && this.shown.isEmpty()) {
+            this.list.setVisibility(View.GONE);
+            this.stateCard.setVisibility(View.GONE);
+            this.loadingView.setVisibility(View.VISIBLE);
+            return;
+        }
+        if (this.lastLoadError != null && this.shown.isEmpty()) {
+            this.list.setVisibility(View.GONE);
+            this.loadingView.setVisibility(View.GONE);
+            this.stateCard.setVisibility(View.VISIBLE);
+            this.stateTitle.setText("Could not read processes");
+            this.stateDesc.setText(this.lastLoadError);
+            this.stateActionBtn.setText("Retry");
+            this.stateActionBtn.setOnClickListener(v -> refresh());
+            return;
+        }
+        if (this.shown.isEmpty()) {
+            this.list.setVisibility(View.GONE);
+            this.loadingView.setVisibility(View.GONE);
+            this.stateCard.setVisibility(View.VISIBLE);
+            if (!this.showEverything && !this.all.isEmpty()) {
+                this.stateTitle.setText("No launchable apps running");
+                this.stateDesc.setText(this.all.size() + " background services are still active.");
+                this.stateActionBtn.setText("Show all processes");
+                this.stateActionBtn.setOnClickListener(v -> {
+                    this.showEverything = true;
+                    applyFilter();
+                    updateFilterAndBottom();
+                    updateContentState();
+                });
+            } else {
+                this.stateTitle.setText("No processes running");
+                this.stateDesc.setText("No user UID processes reported by the system right now.");
+                this.stateActionBtn.setText("Refresh");
+                this.stateActionBtn.setOnClickListener(v -> refresh());
+            }
+            return;
+        }
+        this.loadingView.setVisibility(View.GONE);
+        this.stateCard.setVisibility(View.GONE);
+        this.list.setVisibility(View.VISIBLE);
     }
 
     void toggleSelectAll() {
@@ -1013,69 +1276,16 @@ public class MainActivity extends Activity {
                 selectable.add(app.pkg);
             }
         }
+        if (selectable.isEmpty()) {
+            return;
+        }
         if (this.selected.containsAll(selectable)) {
             this.selected.clear();
         } else {
             this.selected.addAll(selectable);
         }
         this.adapter.notifyDataSetChanged();
-        updateButtons();
-    }
-
-    void updateButtons() {
-        if (this.stopBtn == null) {
-            return;
-        }
-        boolean gaming = GamingMode.isActive(this);
-        int activeColor = gaming ? ORANGE : RED;
-        int count = this.selected.size();
-        if (count == 0) {
-            this.stopBtn.setText(gaming ? "[ tick apps to freeze ]" : "[ tick apps to force stop ]");
-        } else {
-            this.stopBtn.setText((gaming ? "[ freeze selected (" : "[ force stop selected (") + count + ") ]");
-        }
-        this.stopBtn.setTextColor(count == 0 ? DIM : activeColor);
-        this.stopBtn.setBackground(rounded(CARD, count == 0 ? CARD : activeColor));
-        this.stopBtn.setEnabled(count > 0);
-
-        int totalSelectable = 0;
-        for (App app : this.shown) {
-            if (app.tag == null) {
-                totalSelectable++;
-            }
-        }
-        this.selectBtn.setText((totalSelectable > 0 && count == totalSelectable) ? "[ select none ]" : "[ select all ]");
-        this.toggleBtn.setText(this.showEverything ? "[ show: all ]" : "[ show: apps ]");
-    }
-
-    void updateStatus() {
-        if (this.status == null) {
-            return;
-        }
-        int s = shizukuState();
-        if (s == 0) {
-            this.status.setTextColor(YELLOW);
-            this.empty.setText("needs Shizuku to see, stop and freeze apps");
-            this.status.setText("shizuku: not running · tap to open Shizuku");
-        } else if (s == 1) {
-            this.status.setTextColor(YELLOW);
-            this.empty.setText("allow Task Manager in Shizuku's dialog");
-            this.status.setText("shizuku: tap here to allow this app");
-        } else if (this.busy) {
-            this.status.setTextColor(DIM);
-            this.status.setText("working…");
-        } else {
-            long totalKb = 0;
-            for (App app : this.shown) {
-                totalKb += app.rssKb;
-            }
-            int size = this.shown.size();
-            String noun = size == 1 ? " app running · " : " apps running · ";
-            String suffix = this.note != null ? " · " + this.note : "";
-            this.status.setText(size + noun + mb(totalKb) + suffix);
-            this.status.setTextColor(DIM);
-            this.empty.setText(this.showEverything ? "nothing running" : "no apps running · [ show: all ] lists background services too");
-        }
+        updateFilterAndBottom();
     }
 
     final class Adapter extends BaseAdapter {
@@ -1104,24 +1314,38 @@ public class MainActivity extends Activity {
 
             row.box.setChecked(isSelected);
             row.box.setEnabled(!protectedRow);
+            row.box.setButtonTintList(ColorStateList.valueOf(isSelected ? UiKit.AMBER : UiKit.BORDER_CONTROL));
             row.icon.setImageDrawable(MainActivity.this.icons.get(app.pkg));
             row.label.setText(app.label);
             if (protectedRow) {
-                row.sub.setText(app.tag + " · protected");
+                row.sub.setText(app.tag + " · Protected");
             } else {
                 String procsText = app.procs > 1 ? " · " + app.procs + " procs" : "";
                 row.sub.setText(app.pkg + procsText);
             }
             row.mem.setText(mb(app.rssKb));
-            row.stop.setVisibility(protectedRow ? View.GONE : View.VISIBLE);
-            row.stop.setText(gaming ? "[ freeze ]" : "[ stop ]");
-            row.stop.setTextColor(gaming ? ORANGE : RED);
-            row.stop.setOnClickListener(v -> stopOrFreeze(Collections.singletonList(app.pkg)));
-            row.view.setAlpha(protectedRow ? 0.5f : 1.0f);
-            if (isSelected) {
-                row.view.setBackground(rounded(CARD_SEL, ACCENT));
+            row.mem.setTextColor(app.rssKb >= 262144L ? UiKit.AMBER : UiKit.TEXT_PRIMARY);
+
+            if (protectedRow) {
+                row.stop.setVisibility(View.GONE);
+                row.stop.setOnClickListener(null);
             } else {
-                row.view.setBackground(rounded(CARD, CARD));
+                row.stop.setVisibility(View.VISIBLE);
+                row.stop.setText(gaming ? "Freeze" : "Stop");
+                int actionColor = gaming ? UiKit.AMBER : UiKit.RED;
+                int actionFill = gaming ? UiKit.SURFACE_GAMING : UiKit.SURFACE_RAISED;
+                int actionPressed = gaming ? UiKit.SURFACE_GAMING_PRESSED : UiKit.SURFACE_PRESSED;
+                row.stop.setTextColor(actionColor);
+                row.stop.setBackground(UiKit.keycapBg(MainActivity.this, actionFill, actionColor, actionPressed, 8));
+                row.stop.setContentDescription((gaming ? "Freeze " : "Force stop ") + app.label);
+                row.stop.setOnClickListener(v -> stopOrFreeze(Collections.singletonList(app.pkg)));
+            }
+
+            row.view.setAlpha(protectedRow ? 0.65f : 1.0f);
+            if (isSelected) {
+                row.view.setBackground(UiKit.roundRect(MainActivity.this, UiKit.SURFACE_RAISED, UiKit.AMBER, 2, 10));
+            } else {
+                row.view.setBackground(UiKit.roundRect(MainActivity.this, UiKit.SURFACE, UiKit.BORDER_SUBTLE, 1, 10));
             }
             return row.view;
         }
@@ -1140,22 +1364,22 @@ public class MainActivity extends Activity {
             this.view = new LinearLayout(MainActivity.this);
             this.box = new CheckBox(MainActivity.this);
             this.icon = new ImageView(MainActivity.this);
-            this.label = text("", 15, TEXT);
-            this.sub = text("", 11, DIM);
-            this.mem = text("", 13, YELLOW);
-            this.stop = text("[ stop ]", 13, RED);
+            this.label = UiKit.label(MainActivity.this, "", 15, UiKit.TEXT_PRIMARY, UiKit.SANS_BOLD);
+            this.sub = UiKit.label(MainActivity.this, "", 12, UiKit.TEXT_SECONDARY, UiKit.SANS);
+            this.mem = UiKit.label(MainActivity.this, "", 12, UiKit.TEXT_PRIMARY, UiKit.MONO_BOLD);
+            this.stop = UiKit.keycapButton(MainActivity.this, "Stop", 13, UiKit.RED, UiKit.SURFACE_RAISED, UiKit.RED, UiKit.SURFACE_PRESSED, 8);
 
             this.view.setOrientation(LinearLayout.HORIZONTAL);
             this.view.setGravity(Gravity.CENTER_VERTICAL);
-            this.view.setPadding(dp(6), dp(10), dp(12), dp(10));
+            this.view.setPadding(UiKit.dp(MainActivity.this, 8), UiKit.dp(MainActivity.this, 10), UiKit.dp(MainActivity.this, 10), UiKit.dp(MainActivity.this, 10));
 
-            this.box.setButtonTintList(ColorStateList.valueOf(ACCENT));
+            this.box.setButtonTintList(ColorStateList.valueOf(UiKit.BORDER_CONTROL));
             this.box.setClickable(false);
             this.box.setFocusable(false);
             this.view.addView(this.box);
 
-            LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(40), dp(40));
-            iconLp.rightMargin = dp(10);
+            LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(UiKit.dp(MainActivity.this, 38), UiKit.dp(MainActivity.this, 38));
+            iconLp.rightMargin = UiKit.dp(MainActivity.this, 10);
             this.view.addView(this.icon, iconLp);
 
             LinearLayout mid = new LinearLayout(MainActivity.this);
@@ -1164,6 +1388,7 @@ public class MainActivity extends Activity {
             this.label.setEllipsize(TextUtils.TruncateAt.END);
             this.sub.setSingleLine(true);
             this.sub.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+            this.sub.setPadding(0, UiKit.dp(MainActivity.this, 2), 0, 0);
             mid.addView(this.label);
             mid.addView(this.sub);
             this.view.addView(mid, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f));
@@ -1172,49 +1397,24 @@ public class MainActivity extends Activity {
             right.setOrientation(LinearLayout.VERTICAL);
             right.setGravity(Gravity.END);
             this.mem.setGravity(Gravity.END);
-            this.stop.setGravity(Gravity.END);
-            this.stop.setPadding(dp(8), dp(6), 0, dp(2));
+            this.mem.setPadding(0, 0, 0, UiKit.dp(MainActivity.this, 6));
             right.addView(this.mem);
+
+            this.stop.setMinWidth(UiKit.dp(MainActivity.this, 68));
             right.addView(this.stop);
+
             LinearLayout.LayoutParams rightLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            rightLp.leftMargin = dp(8);
+            rightLp.leftMargin = UiKit.dp(MainActivity.this, 10);
             this.view.addView(right, rightLp);
 
             this.view.setTag(this);
         }
     }
 
-    TextView text(String content, int sp, int color) {
-        TextView tv = new TextView(this);
-        tv.setText(content);
-        tv.setTextSize(2, sp);
-        tv.setTextColor(color);
-        tv.setTypeface(this.mono);
-        return tv;
-    }
-
-    TextView button(String content, int color) {
-        TextView tv = text(content, 14, color);
-        tv.setPadding(0, dp(6), dp(14), dp(6));
-        return tv;
-    }
-
-    GradientDrawable rounded(int fillColor, int strokeColor) {
-        GradientDrawable gd = new GradientDrawable();
-        gd.setColor(fillColor);
-        gd.setCornerRadius(dp(12));
-        gd.setStroke(dp(1), strokeColor);
-        return gd;
-    }
-
-    int dp(int value) {
-        return Math.round(value * getResources().getDisplayMetrics().density);
-    }
-
     static String mb(long kb) {
-        if (kb >= 1048576) {
+        if (kb >= 1048576L) {
             return String.format(Locale.US, "%.1f GB", kb / 1048576.0d);
         }
-        return (kb / 1024) + " MB";
+        return (kb / 1024L) + " MB";
     }
 }

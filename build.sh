@@ -62,8 +62,8 @@ mkdir -p build/gen build/classes build/dex
   --auto-add-overlay \
   --min-sdk-version 26 \
   --target-sdk-version 36 \
-  --version-code 5 \
-  --version-name 2.0
+  --version-code 6 \
+  --version-name 2.1
 
 mapfile -t JAVA_FILES < <(find build/gen src -name '*.java' | sort)
 javac -source 11 -target 11 -encoding UTF-8 -cp "$ANDROID_JAR" -d build/classes "${JAVA_FILES[@]}"
