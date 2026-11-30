@@ -978,17 +978,6 @@ public class MainActivity extends Activity {
         this.list.setClipToPadding(false);
         this.adapter = new Adapter();
         this.list.setAdapter(this.adapter);
-        this.list.setOnItemClickListener((parent, view, pos, id) -> {
-            App app = this.shown.get(pos);
-            if (app.tag != null) {
-                return;
-            }
-            if (!this.selected.remove(app.pkg)) {
-                this.selected.add(app.pkg);
-            }
-            this.adapter.notifyDataSetChanged();
-            updateFilterAndBottom();
-        });
         contentHost.addView(this.list, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         this.loadingView = new LinearLayout(this);
@@ -1288,6 +1277,19 @@ public class MainActivity extends Activity {
         updateFilterAndBottom();
     }
 
+    void toggleSelection(App app) {
+        if (app == null || app.tag != null) {
+            return;
+        }
+        if (!this.selected.remove(app.pkg)) {
+            this.selected.add(app.pkg);
+        }
+        if (this.adapter != null) {
+            this.adapter.notifyDataSetChanged();
+        }
+        updateFilterAndBottom();
+    }
+
     final class Adapter extends BaseAdapter {
         @Override
         public int getCount() {
@@ -1342,10 +1344,20 @@ public class MainActivity extends Activity {
             }
 
             row.view.setAlpha(protectedRow ? 0.65f : 1.0f);
-            if (isSelected) {
-                row.view.setBackground(UiKit.roundRect(MainActivity.this, UiKit.SURFACE_RAISED, UiKit.AMBER, 2, 10));
-            } else {
+            row.view.setClickable(!protectedRow);
+            row.view.setFocusable(!protectedRow);
+            if (protectedRow) {
+                row.view.setOnClickListener(null);
+                row.view.setContentDescription(app.label + ", " + app.tag + ", protected");
                 row.view.setBackground(UiKit.roundRect(MainActivity.this, UiKit.SURFACE, UiKit.BORDER_SUBTLE, 1, 10));
+            } else {
+                row.view.setOnClickListener(v -> toggleSelection(app));
+                row.view.setContentDescription((isSelected ? "Selected, " : "") + app.label + ", " + mb(app.rssKb));
+                if (isSelected) {
+                    row.view.setBackground(UiKit.keycapBg(MainActivity.this, UiKit.SURFACE_RAISED, UiKit.AMBER, UiKit.SURFACE_PRESSED, 10));
+                } else {
+                    row.view.setBackground(UiKit.keycapBg(MainActivity.this, UiKit.SURFACE, UiKit.BORDER_SUBTLE, UiKit.SURFACE_PRESSED, 10));
+                }
             }
             return row.view;
         }
