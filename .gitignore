@@ -1,0 +1,16 @@
+build/
+*.apk
+*.aab
+*.dex
+*.class
+*.keystore
+*.jks
+*.pk8
+*.pem
+*.key
+local.env
+.env
+.env.*
+*.log
+tmp/
+.DS_Store

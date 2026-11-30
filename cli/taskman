@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""Android shell via local ADB, with Task Manager bridge commands."""
+import argparse
+import getpass
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+
+PORT = 38765
+ADB_TARGET = 'localhost:5555'
+CONFIG = Path.home() / '.config' / 'taskman-bridge' / 'credentials.json'
+MAX_REPLY = 2 * 1024 * 1024
+
+
+def send_frame(sock, request):
+    payload = json.dumps(request, separators=(',', ':')).encode() + b'\n'
+    if len(payload) > 8192:
+        raise ValueError('request too large')
+    sock.sendall(payload)
+
+
+def receive_frame(stream):
+    response = stream.readline(MAX_REPLY + 1)
+    if len(response) > MAX_REPLY:
+        raise ValueError('bridge response too large')
+    if not response.endswith(b'\n'):
+        raise ValueError('bridge closed the connection without a complete reply')
+    result = json.loads(response)
+    if not isinstance(result, dict) or not isinstance(result.get('ok'), bool):
+        raise ValueError('invalid bridge reply')
+    return result
+
+
+def exchange(request):
+    with socket.create_connection(('127.0.0.1', PORT), timeout=3) as sock:
+        sock.settimeout(8 if request['op'] in ('status', 'pair') else 90)
+        with sock.makefile('rb') as stream:
+            send_frame(sock, request)
+            return receive_frame(stream)
+
+
+def credentials():
+    try:
+        values = json.loads(CONFIG.read_text())
+        if isinstance(values, dict) and valid_key(values.get('token')):
+            return values
+    except (OSError, ValueError):
+        pass
+    raise ValueError('Not paired. Open Task Manager → terminal bridge → Pair terminal, then run: taskman pair')
+
+
+def valid_key(value):
+    return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value) is not None
+
+
+def adb_shell(command, capture_output):
+    if not command.strip() or '\0' in command:
+        raise ValueError('Invalid shell command')
+
+    adb = ['/usr/bin/adb']
+    target = adb + ['-s', ADB_TARGET]
+    try:
+        state = subprocess.run(target + ['get-state'], capture_output=True, timeout=5)
+        if state.returncode != 0:
+            connection = subprocess.run(adb + ['connect', ADB_TARGET], capture_output=True, text=True, timeout=10)
+            state = subprocess.run(target + ['get-state'], capture_output=True, timeout=5)
+            if state.returncode != 0:
+                detail = (connection.stderr or connection.stdout).strip()
+                raise ValueError(f'ADB {ADB_TARGET} unavailable: {detail or "device not ready"}')
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError(f'ADB {ADB_TARGET} did not respond') from exc
+
+    return subprocess.run(target + ['shell', '-T', command], stdin=subprocess.DEVNULL, capture_output=capture_output)
+
+
+def save_credentials(token, shell_key):
+    if not valid_key(token) or (shell_key is not None and not valid_key(shell_key)):
+        raise ValueError('invalid pairing reply')
+    values = {'token': token}
+    if shell_key is not None:
+        values['shell_key'] = shell_key
+    CONFIG.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(CONFIG.parent, 0o700)
+    fd, name = tempfile.mkstemp(prefix='.pair-', dir=CONFIG.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, 'w') as out:
+            json.dump(values, out)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(name, CONFIG)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--json', action='store_true', help='print machine-readable output (never pairing credentials)')
+    subs = parser.add_subparsers(dest='op', required=True)
+    subs.add_parser('pair', help='pair using the one-time code shown in Task Manager')
+    subs.add_parser('status', help='bridge and Shizuku status')
+    subs.add_parser('processes', help='Android processes: UID, PID, RSS in KB, name')
+    stop = subs.add_parser('stop', help='force-stop 1–20 app package names')
+    stop.add_argument('packages', nargs='+')
+    stop.add_argument('-y', '--yes', action='store_true', help='confirm stopping the named apps')
+    subs.add_parser('xos-status', help='check XOS/phantom process protection')
+    subs.add_parser('xos-protect', help='apply the existing XOS memory/phantom protections')
+    gaming = subs.add_parser('gaming', help='manage Gaming Mode (freeze apps until OFF)')
+    gaming_subs = gaming.add_subparsers(dest='gaming_action', required=True)
+    gaming_subs.add_parser('status', help='show Gaming Mode status, frozen apps, and preset')
+    gaming_on = gaming_subs.add_parser('on', help='turn Gaming Mode ON')
+    gaming_on.add_argument('--preset', action='store_true', help='also freeze saved preset apps')
+    gaming_subs.add_parser('off', help='turn Gaming Mode OFF and restore all frozen apps')
+    freeze = subs.add_parser('freeze', help='freeze 1–20 apps until Gaming Mode is OFF')
+    freeze.add_argument('packages', nargs='+')
+    freeze.add_argument('-y', '--yes', action='store_true', help='confirm freezing the named apps')
+    unfreeze = subs.add_parser('unfreeze', help='unfreeze 1–20 frozen apps')
+    unfreeze.add_argument('packages', nargs='+')
+    shell = subs.add_parser('shell', help='run one Android shell command through local ADB')
+    shell.add_argument('command', help='quoted command, for example: taskman shell "id"')
+    subs.add_parser('forget', help='remove this terminal key; revoke it in Task Manager to invalidate other copies')
+    args = parser.parse_args()
+    try:
+        if args.op == 'forget':
+            CONFIG.unlink(missing_ok=True)
+            result = {'ok': True, 'message': 'Local key removed. Use Disable & revoke in Task Manager to invalidate the key.'}
+        elif args.op == 'pair':
+            code = getpass.getpass('Pairing code from Task Manager: ').strip().lower()
+            result = exchange({'op': 'pair', 'code': code, 'supports_shell': True})
+            new_token = result.pop('token', None)
+            shell_key = result.pop('shell_key', None)
+            if result['ok']:
+                save_credentials(new_token, shell_key)
+                result['message'] = 'Paired with shell access.' if shell_key else 'Paired. Try: taskman status'
+        elif args.op == 'shell':
+            result = adb_shell(args.command, capture_output=args.json)
+            if args.json:
+                print(json.dumps({
+                    'ok': True,
+                    'exit_code': result.returncode,
+                    'stdout': result.stdout.decode('utf-8', errors='replace'),
+                    'stderr': result.stderr.decode('utf-8', errors='replace'),
+                }, ensure_ascii=False))
+            return result.returncode
+        else:
+            request = {'op': args.op, 'token': credentials()['token']}
+            if args.op == 'stop':
+                if not 1 <= len(args.packages) <= 20:
+                    raise ValueError('Choose 1 to 20 packages')
+                if not args.yes:
+                    if not sys.stdin.isatty():
+                        raise ValueError('Use --yes to confirm force-stop in a script')
+                    if input('Force-stop ' + ', '.join(args.packages) + '? [y/N] ').lower() != 'y':
+                        return 1
+                request['packages'] = args.packages
+            elif args.op == 'gaming':
+                request['op'] = 'gaming-' + args.gaming_action
+                if args.gaming_action == 'on' and args.preset:
+                    request['freeze_preset'] = True
+            elif args.op == 'freeze':
+                if not 1 <= len(args.packages) <= 20:
+                    raise ValueError('Choose 1 to 20 packages')
+                if not args.yes:
+                    if not sys.stdin.isatty():
+                        raise ValueError('Use --yes to confirm freezing in a script')
+                    if input('Freeze ' + ', '.join(args.packages) + '? [y/N] ').lower() != 'y':
+                        return 1
+                request['op'] = 'gaming-freeze'
+                request['packages'] = args.packages
+            elif args.op == 'unfreeze':
+                if not 1 <= len(args.packages) <= 20:
+                    raise ValueError('Choose 1 to 20 packages')
+                request['op'] = 'gaming-unfreeze'
+                request['packages'] = args.packages
+            result = exchange(request)
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False))
+        elif not result['ok']:
+            print(result.get('message', result.get('error', 'Operation failed')), file=sys.stderr)
+            for item in result.get('results', []):
+                if 'stopped' in item:
+                    status_text = 'stopped' if item['stopped'] else item.get('error', 'failed')
+                else:
+                    status_text = 'skipped' if item.get('skipped') else ('ok' if item.get('ok') else item.get('error', 'failed'))
+                print(item['package'] + ': ' + status_text)
+        elif 'output' in result:
+            print(result['output'], end='')
+        elif args.op == 'status':
+            print('bridge: ' + result['bridge'] + ' · shizuku: ' + result['shizuku'])
+            if 'shell_access' in result:
+                print('shell access: ' + ('on' if result['shell_access'] else 'off'))
+            if 'gaming_active' in result:
+                print('gaming mode: ' + ('ON' if result['gaming_active'] else 'OFF') + ' (' + str(result.get('frozen_count', 0)) + ' frozen)')
+        elif args.op in ('gaming', 'freeze', 'unfreeze'):
+            print('gaming mode: ' + ('ON' if result.get('active') else 'OFF'))
+            frozen = result.get('frozen', [])
+            preset = result.get('preset', [])
+            print('frozen (' + str(len(frozen)) + '): ' + (', '.join(frozen) if frozen else 'none'))
+            print('preset (' + str(len(preset)) + '): ' + (', '.join(preset) if preset else 'none'))
+            for item in result.get('results', []):
+                status_text = 'skipped' if item.get('skipped') else ('ok' if item.get('ok') else item.get('error', 'failed'))
+                print('  ' + item['package'] + ': ' + status_text)
+        elif 'results' in result:
+            for item in result['results']:
+                print(item['package'] + ': stopped')
+        elif args.op.startswith('xos-'):
+            print('XOS policy: ' + ('supported' if result['supported'] else 'unavailable'))
+            print('Memory-high killer: ' + ('off' if result['memory_high_killer_off'] else 'not off'))
+            print('App memory-high killer: ' + ('off' if result['app_memory_high_killer_off'] else 'not off'))
+            print('Phantom monitor: ' + ('off' if result['phantom_monitor_off'] else 'not off'))
+        else:
+            print(result.get('message', 'OK'))
+        return 0 if result['ok'] else 1
+    except (OSError, ValueError, KeyError) as exc:
+        message = str(exc)
+        if isinstance(exc, ConnectionRefusedError):
+            message = 'Bridge is off. Open Task Manager → terminal bridge → Pair terminal (or reopen Task Manager if already enabled).'
+        elif isinstance(exc, TimeoutError):
+            message = 'Bridge did not respond. Open Task Manager to wake it, then retry.'
+        if args.json:
+            print(json.dumps({'ok': False, 'error': 'client_error', 'message': message}))
+        else:
+            print('taskman: ' + message, file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
